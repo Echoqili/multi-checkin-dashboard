@@ -377,6 +377,30 @@ def qoder_checkin(acc):
 # 签到面板 days[]：status 1=未到/未领 2=可领 3=已领；claim_result 1=本次领取 2=已领过
 MM_HOST = "https://agent.minimax.cn"
 MM_TZ = "Asia/Shanghai"
+
+def _mm_today():
+    """北京时间当天日期 YYYY-MM-DD，作为本地签到幂等标记。"""
+    return datetime.now(TZ).strftime("%Y-%m-%d")
+
+def _mm_mark_signed(acc):
+    """签到成功后把 lastSignDate 写回 vault（与账号 id 绑定），用于跨进程幂等。
+
+    背景：部分账号（如 9527）的 status 接口走 scene=4 恒显示「可领」，而 claim
+    固定领取 scene=2，两者场景错配 —— 会导致看板误报「有可领积分」且 cron 每时段
+    重复 claim。故以 claim 的成功结果为准，本地记录当天已签，不再依赖 status 场景。
+    """
+    today = _mm_today()
+    acc["lastSignDate"] = today
+    try:
+        v = read_vault()
+        for a in v["platforms"].get("minimax", []):
+            if a.get("id") == acc.get("id"):
+                a["lastSignDate"] = today
+                break
+        write_vault(v)
+    except Exception as e:
+        audit("MiniMax 签到标记写回失败 id=%s err=%s" % (acc.get("id"), str(e)[:80]))
+
 def mm_ensure_token(acc):
     """token 临期/过期时用 refresh_token 自动换新并写回 vault（免手动续期）。"""
     exp = acc.get("expiresAtMs") or 0
@@ -423,12 +447,14 @@ def mm_status(acc):
     today = next((x for x in days if x.get("is_today")), None)
     claimable = any(x.get("status") == 2 for x in days)
     daily = (today or {}).get("points", 400)
-    checked = bool(today and today.get("status") == 3)
+    # 权威判定：优先本地成功标记，其次 status 已领(status=3)。
+    # 避免 scene 4 账号因场景错配恒显示「可领」造成的误报与重复 claim。
+    checked = (acc.get("lastSignDate") == _mm_today()) or bool(today and today.get("status") == 3)
     note = "今日已领" if checked else ("有可领积分" if claimable else "今日未签")
     return {"ok": True, "checked_in": checked, "daily": daily, "note": note}
 def mm_checkin(acc):
-    st = mm_status(acc)
-    if st.get("ok") and st.get("checked_in"):
+    # 跨进程幂等：今天已成功签到过则直接跳过，不再重复调用 claim。
+    if acc.get("lastSignDate") == _mm_today():
         return {"ok": True, "note": "今日已签（跳过）"}
     url = MM_HOST + "/minimax-cloud/api/v1/signin/claim?timezone_id=" + MM_TZ
     code, body = http_json(url, "POST", mm_headers(acc), {})
@@ -436,8 +462,11 @@ def mm_checkin(acc):
         return {"ok": False, "note": "签到失败 HTTP %s" % code}
     d = body.get("data") or body
     cr = d.get("claim_result")
-    if cr == 2: return {"ok": True, "note": "今日已签（跳过）"}
+    if cr == 2:
+        _mm_mark_signed(acc)
+        return {"ok": True, "note": "今日已签（跳过）"}
     if cr == 1:
+        _mm_mark_signed(acc)
         return {"ok": True, "note": "签到成功 +%s 分" % d.get("points", 400)}
     return {"ok": False, "note": "签到失败：%s" % (body.get("base_resp", {}).get("status_msg") or cr)}
 
