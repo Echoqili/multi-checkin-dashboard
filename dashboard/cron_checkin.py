@@ -30,10 +30,13 @@ def run(pk):
         except Exception as e:
             note = "异常：" + str(e)[:80]
         line = "[%s] %s / %s: %s" % (line_prefix, meta["label"], acc.get("name"), note)
+        # 只写日志文件一次。cron 已把 stdout 重定向到同一份日志，不能再 print，
+        # 否则每条记录会双写；终端手动运行时用 isatty() 判断，单独打印供实时查看。
         try:
             with open(meta["log"], "a", encoding="utf-8") as f: f.write(line + "\n")
         except Exception: pass
-        print(line)
+        if sys.stdout.isatty():
+            print(line)
 
 if __name__ == "__main__":
     arg = sys.argv[1] if len(sys.argv) > 1 else "all"
