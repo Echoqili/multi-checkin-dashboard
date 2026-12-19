@@ -32,6 +32,14 @@ SESSIONS = {}          # token -> {"ts":.., "email":..}
 SESSION_TTL = 8 * 3600 # 8 小时
 _lock = threading.Lock()
 _vault_lock = threading.Lock()
+# MiniMax / Qoder 的 refresh_token 是一次性滚动的：看板多线程可能同时读到临期凭据，
+# 若各自拿同一个旧 rt 去刷新，第二个必然 400 且会互相覆盖 vault。按账号串行化刷新。
+_refresh_locks = {}
+_refresh_locks_guard = threading.Lock()
+
+def _refresh_lock_for(key):
+    with _refresh_locks_guard:
+        return _refresh_locks.setdefault(key, threading.Lock())
 
 # ---- 发信限流参数（可按实际调整）----
 SEND_COOLDOWN   = 60    # 同邮箱两次发送最小间隔（秒）
@@ -297,30 +305,41 @@ def qoder_headers(acc, token=None):
 
 def qoder_refresh(acc):
     """用 refreshToken 换新设备令牌。Qoder 返回字段是 device_token（非 token/accessToken），
-    且 refresh_token 会轮换——成功后必须立刻写回 vault，否则旧 rt 作废。"""
-    rt = acc.get("refreshToken")
-    if not rt: return False
-    code, body = http_json("https://openapi.qoder.com.cn/api/v1/deviceToken/refresh", "POST",
-                           qoder_headers(acc), {"refresh_token": rt})
-    if code != 200 or not isinstance(body, dict): return False
-    at = body.get("device_token") or body.get("token") or body.get("accessToken")
-    if not at: return False
-    nrt = body.get("refresh_token") or rt
-    exp = body.get("expires_at", "")
-    acc["accessToken"], acc["refreshToken"] = at, nrt
-    if exp: acc["expiresAt"] = exp
-    try:
+    且 refresh_token 会轮换——成功后必须立刻写回 vault，否则旧 rt 作废。
+    按账号加锁：多线程同时看到临期凭据时，只允许一个请求消耗旧 rt，其余等待后复用新凭据。"""
+    lock = _refresh_lock_for("qoder:" + str(acc.get("id") or ""))
+    with lock:
+        # 锁内重读 vault：前一个线程可能刚刷新过，直接复用，避免二次消耗已作废的 rt
         v = read_vault()
-        for a in v["platforms"].get("qoder", []):
-            if a.get("id") == acc.get("id"):
-                a["accessToken"], a["refreshToken"] = at, nrt
-                if exp: a["expiresAt"] = exp
-                break
-        write_vault(v)
-        audit("Qoder 凭据自动续期成功 id=%s 到期=%s" % (acc.get("id"), exp or "?"))
-    except Exception as e:
-        audit("Qoder 凭据写回失败 id=%s err=%s" % (acc.get("id"), str(e)[:80]))
-    return True
+        fresh = next((a for a in v["platforms"].get("qoder", []) if a.get("id") == acc.get("id")), None)
+        if fresh and fresh.get("accessToken") != acc.get("accessToken"):
+            for k in ("accessToken", "refreshToken", "expiresAt"):
+                if fresh.get(k) is not None: acc[k] = fresh[k]
+            audit("Qoder 复用并发刷新的新凭据 id=%s" % acc.get("id"))
+            return True
+        rt = acc.get("refreshToken")
+        if not rt: return False
+        code, body = http_json("https://openapi.qoder.com.cn/api/v1/deviceToken/refresh", "POST",
+                               qoder_headers(acc), {"refresh_token": rt})
+        if code != 200 or not isinstance(body, dict): return False
+        at = body.get("device_token") or body.get("token") or body.get("accessToken")
+        if not at: return False
+        nrt = body.get("refresh_token") or rt
+        exp = body.get("expires_at", "")
+        acc["accessToken"], acc["refreshToken"] = at, nrt
+        if exp: acc["expiresAt"] = exp
+        try:
+            v = read_vault()
+            for a in v["platforms"].get("qoder", []):
+                if a.get("id") == acc.get("id"):
+                    a["accessToken"], a["refreshToken"] = at, nrt
+                    if exp: a["expiresAt"] = exp
+                    break
+            write_vault(v)
+            audit("Qoder 凭据自动续期成功 id=%s 到期=%s" % (acc.get("id"), exp or "?"))
+        except Exception as e:
+            audit("Qoder 凭据写回失败 id=%s err=%s" % (acc.get("id"), str(e)[:80]))
+        return True
 
 def qoder_call(acc, path, method="GET", body=None):
     code, data = http_json("https://openapi.qoder.com.cn" + path, method, qoder_headers(acc), body)
@@ -332,7 +351,9 @@ def qoder_call(acc, path, method="GET", body=None):
     return code, data
 def qoder_campaigns(acc):
     """返回 (data, benefits可领, benefits已领, svr_claimable)。
-    兼容两种活动类型：CLAIM_BENEFIT(领取福利) 与 VIEW_DETAILS(查看详情/已领)。"""
+    兼容两种活动类型：CLAIM_BENEFIT(领取福利) 与 VIEW_DETAILS(查看详情/已领)。
+    注意：顶层 claimable 字段恒为 true（表示"有活动可参与"），与今日签到是否已领无关，
+    不可作为未签判据，否则看板天天误报「有可领活动 / 未签」。"""
     code, data = qoder_call(acc, "/sash/api/v1/me/campaigns")
     if code != 200 or not isinstance(data, dict):
         return None, [], [], False
@@ -343,13 +364,15 @@ def qoder_campaigns(acc):
     claimable_list = [x for x in camps if isinstance(x, dict) and x.get("claimStatus") == "CLAIMABLE"]
     # 已领且在活动期
     claimed_list = [x for x in camps if isinstance(x, dict) and x.get("claimStatus") == "CLAIMED" and in_window(x)]
-    svr_claimable = bool(data.get("claimable")) or bool(claimable_list)
+    # 兼容字段：仅反映真实可领列表，不再把顶层 claimable 混进来
+    svr_claimable = bool(claimable_list)
     return data, claimable_list, claimed_list, svr_claimable
 
 def qoder_status(acc):
     data, claimable, claimed, svr_claimable = qoder_campaigns(acc)
     if data is None: return {"ok": False, "note": "查询失败"}
-    if claimable or svr_claimable: return {"ok": True, "checked_in": False, "daily": 100, "note": "有可领活动"}
+    # 只认活动自身的 claimStatus：顶层 claimable 恒 true，不代表今日未签
+    if claimable: return {"ok": True, "checked_in": False, "daily": 100, "note": "有可领活动"}
     if claimed: return {"ok": True, "checked_in": True, "daily": 100, "note": "今日已领取"}
     return {"ok": True, "checked_in": True, "daily": 100, "note": "今日无可领签到活动"}
 
@@ -402,34 +425,46 @@ def _mm_mark_signed(acc):
         audit("MiniMax 签到标记写回失败 id=%s err=%s" % (acc.get("id"), str(e)[:80]))
 
 def mm_ensure_token(acc):
-    """token 临期/过期时用 refresh_token 自动换新并写回 vault（免手动续期）。"""
-    exp = acc.get("expiresAtMs") or 0
-    now_ms = time.time() * 1000
-    if exp - now_ms > 3600_000:   # 距到期 > 1 小时，无需续
-        return acc
-    rt = acc.get("refreshToken")
-    if not rt: return acc
-    body = urllib.parse.urlencode({
-        "grant_type": "refresh_token", "refresh_token": rt,
-        "client_id": acc.get("clientId") or "mcode-public",
-        "scope": "agent.default", "audience": acc.get("audience") or "agent-backend",
-    }).encode()
-    req = urllib.request.Request("https://account.minimax.cn/oauth2/token", data=body,
-        headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"})
-    try:
-        with urllib.request.urlopen(req, timeout=20) as r: d = json.load(r)
-        acc["accessToken"] = d["access_token"]
-        acc["refreshToken"] = d.get("refresh_token") or rt
-        acc["expiresAtMs"] = int(time.time() * 1000) + int(d.get("expires_in", 43200)) * 1000
-        # 写回 vault
+    """token 临期/过期时用 refresh_token 自动换新并写回 vault（免手动续期）。
+    并发保护：refresh_token 一次性滚动，多线程同时看到临期凭据时会各自拿旧 rt 刷新，
+    第二个必然 400 并可能覆盖首个成功结果。按账号加锁，锁内发现已被刷新则直接复用。"""
+    lock = _refresh_lock_for("minimax:" + str(acc.get("id") or ""))
+    with lock:
         v = read_vault()
-        for a in v["platforms"].get("minimax", []):
-            if a.get("id") == acc.get("id"):
-                a.update(accessToken=acc["accessToken"], refreshToken=acc["refreshToken"], expiresAtMs=acc["expiresAtMs"])
-        write_vault(v)
-        audit("MiniMax token 自动续期成功 id=%s" % acc.get("id"))
-    except Exception as e:
-        audit("MiniMax token 续期失败 id=%s err=%s" % (acc.get("id"), str(e)[:100]))
+        fresh = next((a for a in v["platforms"].get("minimax", []) if a.get("id") == acc.get("id")), None)
+        if fresh and fresh.get("accessToken") and fresh.get("accessToken") != acc.get("accessToken"):
+            # 另一个线程已刷新：复用它的新凭据，不再消耗（已作废的）旧 rt
+            for k in ("accessToken", "refreshToken", "expiresAtMs"):
+                if fresh.get(k) is not None: acc[k] = fresh[k]
+            audit("MiniMax 复用并发刷新的新凭据 id=%s" % acc.get("id"))
+            return acc
+        exp = acc.get("expiresAtMs") or 0
+        now_ms = time.time() * 1000
+        if exp - now_ms > 3600_000:   # 距到期 > 1 小时，无需续
+            return acc
+        rt = acc.get("refreshToken")
+        if not rt: return acc
+        body = urllib.parse.urlencode({
+            "grant_type": "refresh_token", "refresh_token": rt,
+            "client_id": acc.get("clientId") or "mcode-public",
+            "scope": "agent.default", "audience": acc.get("audience") or "agent-backend",
+        }).encode()
+        req = urllib.request.Request("https://account.minimax.cn/oauth2/token", data=body,
+            headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r: d = json.load(r)
+            acc["accessToken"] = d["access_token"]
+            acc["refreshToken"] = d.get("refresh_token") or rt
+            acc["expiresAtMs"] = int(time.time() * 1000) + int(d.get("expires_in", 43200)) * 1000
+            # 写回 vault（锁内重读，避免覆盖其他线程写入的 lastSignDate 等字段）
+            v = read_vault()
+            for a in v["platforms"].get("minimax", []):
+                if a.get("id") == acc.get("id"):
+                    a.update(accessToken=acc["accessToken"], refreshToken=acc["refreshToken"], expiresAtMs=acc["expiresAtMs"])
+            write_vault(v)
+            audit("MiniMax token 自动续期成功 id=%s" % acc.get("id"))
+        except Exception as e:
+            audit("MiniMax token 续期失败 id=%s err=%s" % (acc.get("id"), str(e)[:100]))
     return acc
 def mm_headers(acc):
     mm_ensure_token(acc)
